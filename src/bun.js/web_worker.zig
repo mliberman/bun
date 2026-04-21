@@ -589,11 +589,21 @@ fn onUnhandledRejection(vm: *jsc.VirtualMachine, globalObject: *jsc.JSGlobalObje
     // Don't call exitAndDeinit() directly here — we're still inside the JS
     // execution context (entryScope is active from handleRejectedPromises).
     // Tearing down the VM now triggers a JSC assertion failure
-    // (!vm().entryScope in Heap::lastChanceToFinalize). Instead, request
-    // termination so spin()'s event loop breaks out and calls exitAndDeinit()
-    // after the JS call stack has unwound.
+    // (!vm().entryScope in Heap::lastChanceToFinalize). Set the Zig-level
+    // terminate flag and wake the loop so spin()'s while-loop breaks on its
+    // next hasRequestedTerminate() check and calls exitAndDeinit() after the
+    // JS call stack has unwound.
+    //
+    // Deliberately NOT calling the shared notifyNeedTermination() helper:
+    // that also requests JSC-level termination (TerminationException at the
+    // next safepoint), which mid-unwind of this rejection handler leaves
+    // entryScope active when exitAndDeinit() runs, reproducing the very
+    // assertion we're avoiding. The parent-thread terminate() path still
+    // goes through notifyNeedTermination(); this path only needs the
+    // cooperative Zig flag.
     if (!worker.exit_called) vm.exit_handler.exit_code = 1;
-    worker.notifyNeedTermination();
+    _ = worker.setRequestedTerminate();
+    vm.eventLoop().wakeup();
 }
 
 fn setStatus(this: *WebWorker, status: Status) void {
