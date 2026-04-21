@@ -1,0 +1,39 @@
+--- a/src/win/pipe.c
++++ b/src/win/pipe.c
+@@ -106,8 +106,35 @@
+ }
+ 
+ 
++static int uv__is_appcontainer;
++static uv_once_t uv__is_appcontainer_init_guard = UV_ONCE_INIT;
++
++
++static void uv__init_is_appcontainer(void) {
++  HANDLE token;
++  DWORD is_appcontainer;
++  DWORD returned;
++
++  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
++    return;
++  if (GetTokenInformation(token,
++                          TokenIsAppContainer,
++                          &is_appcontainer,
++                          sizeof(is_appcontainer),
++                          &returned))
++    uv__is_appcontainer = is_appcontainer ? 1 : 0;
++  CloseHandle(token);
++}
++
++
+ static void uv__unique_pipe_name(unsigned long long ptr, char* name, size_t size) {
+-  snprintf(name, size, "\\\\?\\pipe\\uv\\%llu-%lu", ptr, GetCurrentProcessId());
++  /* Inside an AppContainer the global \Device\NamedPipe\ namespace returns
++   * ERROR_ACCESS_DENIED, and uv__pipe_server would retry forever. Use the
++   * per-AppContainer LOCAL namespace, which the kernel rewrites to a private
++   * pipe directory. */
++  uv_once(&uv__is_appcontainer_init_guard, uv__init_is_appcontainer);
++  snprintf(name, size, "\\\\?\\pipe\\%suv\\%llu-%lu",
++           uv__is_appcontainer ? "LOCAL\\" : "", ptr, GetCurrentProcessId());
+ }
+ 
+ 
