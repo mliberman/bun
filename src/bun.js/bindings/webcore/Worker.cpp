@@ -258,14 +258,27 @@ ExceptionOr<void> Worker::postMessage(JSC::JSGlobalObject& state, JSC::JSValue m
 
     MessageWithMessagePorts messageWithMessagePorts { serialized.releaseReturnValue(), disentangledPorts.releaseReturnValue() };
 
-    this->postTaskToWorkerGlobalScope([message = WTF::move(messageWithMessagePorts)](auto& context) mutable {
+    // Ref the parent event loop while the worker processes this message.
+    // Without this, an unref'd worker causes the parent event loop to exit
+    // before the worker can process the message and send a response.
+    auto* parentContext = scriptExecutionContext();
+    auto parentContextId = parentContext->identifier();
+
+    auto task = Function<void(ScriptExecutionContext&)>([message = WTF::move(messageWithMessagePorts), parentContextId](auto& context) mutable {
         Zig::GlobalObject* globalObject = jsCast<Zig::GlobalObject*>(context.jsGlobalObject());
 
         auto ports = MessagePort::entanglePorts(context, WTF::move(message.transferredPorts));
         auto event = MessageEvent::create(*globalObject, message.message.releaseNonNull(), nullptr, WTF::move(ports));
 
         globalObject->globalEventScope->dispatchEvent(event.event);
+
+        ScriptExecutionContext::postTaskTo(parentContextId, [](ScriptExecutionContext& parentCtx) {
+            parentCtx.unrefEventLoop();
+        });
     });
+
+    parentContext->refEventLoop();
+    this->postTaskToWorkerGlobalScope(WTF::move(task));
     return {};
 }
 
@@ -446,7 +459,20 @@ bool Worker::dispatchExit(int32_t exitCode)
     if (!ctx)
         return false;
 
-    return ScriptExecutionContext::postTaskTo(ctx->identifier(), [exitCode, protectedThis = Ref { *this }](ScriptExecutionContext& context) -> void {
+    // Each task in m_pendingTasks holds one parent event loop ref. If the
+    // worker exits before draining them, those refs leak unless we unwind
+    // them here.
+    uint32_t leakedRefs = 0;
+    {
+        Locker lock(this->m_pendingTasksMutex);
+        leakedRefs = static_cast<uint32_t>(m_pendingTasks.size());
+        m_pendingTasks.clear();
+    }
+
+    return ScriptExecutionContext::postTaskTo(ctx->identifier(), [exitCode, leakedRefs, protectedThis = Ref { *this }](ScriptExecutionContext& context) -> void {
+        for (uint32_t i = 0; i < leakedRefs; i++)
+            context.unrefEventLoop();
+
         protectedThis->m_onlineClosingFlags = ClosingFlag;
 
         if (protectedThis->hasEventListeners(eventNames().closeEvent)) {
@@ -679,21 +705,29 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPostMessage,
 
     ExceptionOr<Vector<TransferredMessagePort>> disentangledPorts = MessagePort::disentanglePorts(WTF::move(ports));
     if (disentangledPorts.hasException()) {
-        WebCore::propagateException(*globalObject, scope, serialized.releaseException());
+        WebCore::propagateException(*globalObject, scope, disentangledPorts.releaseException());
         RELEASE_AND_RETURN(scope, {});
     }
     scope.assertNoException();
 
     MessageWithMessagePorts messageWithMessagePorts { serialized.releaseReturnValue(), disentangledPorts.releaseReturnValue() };
 
-    ScriptExecutionContext::postTaskTo(context->identifier(), [message = messageWithMessagePorts, protectedThis = Ref { *worker }, ports](ScriptExecutionContext& context) mutable {
-        Zig::GlobalObject* globalObject = jsCast<Zig::GlobalObject*>(context.jsGlobalObject());
+    // Ref the parent event loop to keep it alive while this message is in-flight.
+    // Without this, an unref'd worker's messages can be lost because the parent
+    // event loop exits before processing the enqueued task.
+    context->refEventLoop();
 
-        auto ports = MessagePort::entanglePorts(context, WTF::move(message.transferredPorts));
-        auto event = MessageEvent::create(*globalObject, message.message.releaseNonNull(), nullptr, WTF::move(ports));
+    if (!ScriptExecutionContext::postTaskTo(context->identifier(), [message = messageWithMessagePorts, protectedThis = Ref { *worker }](ScriptExecutionContext& context) mutable {
+            Zig::GlobalObject* globalObject = jsCast<Zig::GlobalObject*>(context.jsGlobalObject());
 
-        protectedThis->dispatchEvent(event.event);
-    });
+            auto ports = MessagePort::entanglePorts(context, WTF::move(message.transferredPorts));
+            auto event = MessageEvent::create(*globalObject, message.message.releaseNonNull(), nullptr, WTF::move(ports));
+
+            protectedThis->dispatchEvent(event.event);
+            context.unrefEventLoop();
+        })) {
+        context->unrefEventLoop();
+    }
 
     return JSValue::encode(jsUndefined());
 }
