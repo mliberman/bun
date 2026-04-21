@@ -1,0 +1,43 @@
+--- a/src/win/fs.c
++++ b/src/win/fs.c
+@@ -3041,8 +3041,39 @@ static void fs__realpath(uv_fs_t* req) {
+ 
+   assert(req->ptr == NULL);
+   if (fs__realpath_handle(handle, (char**) &req->ptr) == -1) {
++    DWORD err = GetLastError();
+     CloseHandle(handle);
+-    SET_REQ_WIN32_ERROR(req, GetLastError());
++    /* Inside a Windows AppContainer, GetFinalPathNameByHandleW with
++     * VOLUME_NAME_DOS fails with ERROR_ACCESS_DENIED: resolving the NT
++     * device path to a DOS drive letter walks GLOBAL?? symlinks that the
++     * container denies. CreateFileW itself succeeds — the failure is
++     * specifically in GetFinalPathNameByHandleW. Fall back to
++     * GetFullPathNameW on the original path: it gives a canonicalized
++     * absolute DOS path without needing handle-to-drive-letter resolution.
++     * Symlinks are not resolved, but AppContainer blocks that anyway. */
++    if (err == ERROR_ACCESS_DENIED) {
++      DWORD required = GetFullPathNameW(req->file.pathw, 0, NULL, NULL);
++      if (required > 0) {
++        WCHAR* w_path = uv__malloc(required * sizeof(WCHAR));
++        if (w_path == NULL) {
++          SET_REQ_WIN32_ERROR(req, ERROR_OUTOFMEMORY);
++          return;
++        }
++        DWORD got = GetFullPathNameW(req->file.pathw, required, w_path, NULL);
++        if (got > 0 && got < required) {
++          ssize_t r = uv_utf16_to_wtf8(w_path, got, (char**) &req->ptr, NULL);
++          uv__free(w_path);
++          if (r >= 0) {
++            req->flags |= UV_FS_FREE_PTR;
++            SET_REQ_RESULT(req, 0);
++            return;
++          }
++        } else {
++          uv__free(w_path);
++        }
++      }
++    }
++    SET_REQ_WIN32_ERROR(req, err);
+     return;
+   }
+ 

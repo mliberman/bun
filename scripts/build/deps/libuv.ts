@@ -26,6 +26,7 @@ export const libuv: Dependency = {
     "patches/libuv/fix-win-pipe-cancel-race.patch",
     "patches/libuv/fix-win-appcontainer-pipe-namespace.patch",
     "patches/libuv/fix-win-appcontainer-nul-handle.patch",
+    "patches/libuv/fix-win-appcontainer-fs-access.patch",
   ],
 
   build: cfg => {
