@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
-test("worker.unref() does not prevent receiving pending messages", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
+test.each([
+  {
+    name: "does not prevent receiving pending messages",
+    script: `
 const { Worker } = require('worker_threads');
 
 const w = new Worker(\`
@@ -25,22 +23,11 @@ w.once('message', () => {
 
 w.postMessage('go');
 `,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("done\n");
-  expect(exitCode).toBe(0);
-});
-
-test("worker.unref() with string message roundtrip", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
+    expected: "done\n",
+  },
+  {
+    name: "with string message roundtrip",
+    script: `
 const { Worker } = require('worker_threads');
 
 const w = new Worker(\`
@@ -58,22 +45,11 @@ w.once('message', (msg) => {
 
 w.postMessage('hello');
 `,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("reply: hello\n");
-  expect(exitCode).toBe(0);
-});
-
-test("worker.unref() does not hang when worker fails to start", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
+    expected: "reply: hello\n",
+  },
+  {
+    name: "does not hang when worker fails to start",
+    script: `
 const { Worker } = require('worker_threads');
 
 const w = new Worker('./nonexistent_file_' + Date.now() + '.js');
@@ -83,22 +59,11 @@ w.on('error', () => {
 w.unref();
 w.postMessage('go');
 `,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("error\n");
-  expect(exitCode).toBe(0);
-});
-
-test("worker.unref() allows exit when no messages are pending", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
+    expected: "error\n",
+  },
+  {
+    name: "allows exit when no messages are pending",
+    script: `
 const { Worker } = require('worker_threads');
 
 const w = new Worker(\`
@@ -108,12 +73,16 @@ const w = new Worker(\`
 w.unref();
 console.log('exited');
 `,
-    ],
+    expected: "exited\n",
+  },
+])("worker.unref() $name", async ({ script, expected }) => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
     env: bunEnv,
     stderr: "pipe",
   });
 
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("exited\n");
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe(expected);
   expect(exitCode).toBe(0);
 });
