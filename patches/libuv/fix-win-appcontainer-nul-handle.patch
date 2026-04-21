@@ -1,0 +1,35 @@
+--- a/src/win/process-stdio.c
++++ b/src/win/process-stdio.c
+@@ -158,7 +158,31 @@ int uv__create_nul_handle(HANDLE* handle_ptr,
+                        0,
+                        NULL);
+   if (handle == INVALID_HANDLE_VALUE) {
+-    return GetLastError();
++    DWORD err = GetLastError();
++    /* Inside an AppContainer, CreateFileW(L"NUL", ...) returns
++     * ERROR_ACCESS_DENIED because \Device\Null is not in the container's
++     * object namespace. Without this fallback every uv_spawn() with any
++     * UV_IGNORE stdio slot fails with EPERM. Substitute an anonymous pipe:
++     * return the end matching the requested access and close the other
++     * in the parent: reads see EOF, writes fill the pipe buffer and then
++     * fail with ERROR_BROKEN_PIPE when no reader remains. Good enough for
++     * UV_IGNORE, which just wants "redirect to nothing". Upstream bug:
++     * https://github.com/libuv/libuv/issues/1690 */
++    if (err != ERROR_ACCESS_DENIED)
++      return err;
++    HANDLE read_end, write_end;
++    if (!CreatePipe(&read_end, &write_end, &sa, 0))
++      return GetLastError();
++    /* FILE_GENERIC_WRITE and FILE_READ_ATTRIBUTES overlap with
++     * FILE_GENERIC_READ (via FILE_READ_ATTRIBUTES), so match on the
++     * data-write bits specifically to route writers to the write end. */
++    if (access & (FILE_WRITE_DATA | GENERIC_WRITE)) {
++      CloseHandle(read_end);
++      handle = write_end;
++    } else {
++      CloseHandle(write_end);
++      handle = read_end;
++    }
+   }
+
+   *handle_ptr = handle;
