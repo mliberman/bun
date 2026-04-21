@@ -13,12 +13,19 @@ test.concurrent.each([
       };
     `,
     "main.ts": `
-      setTimeout(() => { process.exit(1); }, 5000);
+      // Watchdog: if close never arrives (regression in dispatch path),
+      // exit with code 1 so the outer test fails cleanly rather than hanging.
+      // Cleared in the close handler so it can't race the success exit below
+      // under slow ASAN/CI where close may arrive near the watchdog deadline.
+      const watchdog = setTimeout(() => { process.exit(1); }, 5000);
       const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
       worker.addEventListener("open", () => { worker.postMessage("go"); });
       worker.addEventListener("error", (e) => { console.log("error event received"); });
       worker.addEventListener("close", () => {
+        clearTimeout(watchdog);
         console.log("close event received");
+        // Keep main alive briefly so the worker thread's VM teardown
+        // (where the SIGABRT used to fire) can complete.
         setTimeout(() => process.exit(0), 500);
       });
     `,
