@@ -759,6 +759,7 @@ const realpathSync: typeof import("node:fs").realpathSync =
           p = getValidatedPath(p);
         }
         throwIfNullBytesInFileName(p);
+        const originalPath: string = p;
         const knownHard = new Set();
 
         // Current character position in p
@@ -774,9 +775,28 @@ const realpathSync: typeof import("node:fs").realpathSync =
         current = base = splitRootWindows(p);
         pos = current.length;
 
-        // On windows, check that the root exists. On unix there is no need.
-        let lastStat: StatsType = lstatSync(base, { throwIfNoEntry: true });
-        if (lastStat === undefined) return;
+        // The emulated walk lstat's each path component from the drive root
+        // down, to match Node's subst-drive behavior. Inside a Windows
+        // AppContainer, lstat on parent directories outside the container's
+        // allowed filesystem policy fails with EPERM — even though the leaf
+        // path is accessible. When we hit that, delegate to the native impl
+        // (GetFinalPathNameByHandleW via uv_fs_realpath) which resolves the
+        // path by opening a handle to the leaf directly, no parent walk. The
+        // tradeoff is that in AppContainer we lose the subst-drive emulation,
+        // which is acceptable since AppContainer filesystem policy is expressed
+        // in canonical paths anyway.
+        const fallbackToNative = (): ReturnType<typeof import("node:fs").realpathSync> => {
+          return fs.realpathNativeSync(originalPath, options) as any;
+        };
+
+        let lastStat: StatsType;
+        try {
+          lastStat = lstatSync(base, { throwIfNoEntry: true });
+          if (lastStat === undefined) return;
+        } catch (e: any) {
+          if (e?.code === "EPERM" || e?.code === "EACCES") return fallbackToNative();
+          throw e;
+        }
         knownHard.$add(base);
 
         const pathModule = require("node:path");
@@ -784,55 +804,60 @@ const realpathSync: typeof import("node:fs").realpathSync =
         // Walk down the path, swapping out linked path parts for their real
         // values
         // NB: p.length changes.
-        while (pos < p.length) {
-          // find the next part
-          const result = nextPartWindows(p, pos);
-          previous = current;
-          if (result === -1) {
-            const last = p.slice(pos);
-            current += last;
-            base = previous + last;
-            pos = p.length;
-          } else {
-            current += p.slice(pos, result + 1);
-            base = previous + p.slice(pos, result);
-            pos = result + 1;
-          }
-
-          // Continue if not a symlink, break if a pipe/socket
-          if (knownHard.$has(base)) {
-            if (lastStat.isFIFO() || lastStat.isSocket()) {
-              break;
+        try {
+          while (pos < p.length) {
+            // find the next part
+            const result = nextPartWindows(p, pos);
+            previous = current;
+            if (result === -1) {
+              const last = p.slice(pos);
+              current += last;
+              base = previous + last;
+              pos = p.length;
+            } else {
+              current += p.slice(pos, result + 1);
+              base = previous + p.slice(pos, result);
+              pos = result + 1;
             }
-            continue;
-          }
 
-          let resolvedLink;
-          lastStat = fs.lstatSync(base, { throwIfNoEntry: true });
-          if (lastStat === undefined) return;
+            // Continue if not a symlink, break if a pipe/socket
+            if (knownHard.$has(base)) {
+              if (lastStat.isFIFO() || lastStat.isSocket()) {
+                break;
+              }
+              continue;
+            }
 
-          if (!lastStat.isSymbolicLink()) {
-            knownHard.$add(base);
-            continue;
-          }
-
-          lastStat = fs.statSync(base, { throwIfNoEntry: true });
-          const linkTarget = fs.readlinkSync(base);
-          resolvedLink = pathModule.resolve(previous, linkTarget);
-
-          // Resolve the link, then start over
-          p = pathModule.resolve(resolvedLink, p.slice(pos));
-
-          // Skip over roots
-          current = base = splitRootWindows(p);
-          pos = current.length;
-
-          // On windows, check that the root exists. On unix there is no need.
-          if (!knownHard.$has(base)) {
+            let resolvedLink;
             lastStat = fs.lstatSync(base, { throwIfNoEntry: true });
             if (lastStat === undefined) return;
-            knownHard.$add(base);
+
+            if (!lastStat.isSymbolicLink()) {
+              knownHard.$add(base);
+              continue;
+            }
+
+            lastStat = fs.statSync(base, { throwIfNoEntry: true });
+            const linkTarget = fs.readlinkSync(base);
+            resolvedLink = pathModule.resolve(previous, linkTarget);
+
+            // Resolve the link, then start over
+            p = pathModule.resolve(resolvedLink, p.slice(pos));
+
+            // Skip over roots
+            current = base = splitRootWindows(p);
+            pos = current.length;
+
+            // On windows, check that the root exists. On unix there is no need.
+            if (!knownHard.$has(base)) {
+              lastStat = fs.lstatSync(base, { throwIfNoEntry: true });
+              if (lastStat === undefined) return;
+              knownHard.$add(base);
+            }
           }
+        } catch (e: any) {
+          if (e?.code === "EPERM" || e?.code === "EACCES") return fallbackToNative();
+          throw e;
         }
 
         return encodeRealpathResult(p, encoding);
@@ -878,6 +903,7 @@ const realpath: typeof import("node:fs").realpath =
           p = getValidatedPath(p);
         }
         throwIfNullBytesInFileName(p);
+        const originalPath: string = p;
 
         const knownHard = new Set();
         const pathModule = require("node:path");
@@ -896,11 +922,21 @@ const realpath: typeof import("node:fs").realpath =
 
         let lastStat!: StatsType;
 
+        // See realpathSync above re: AppContainer EPERM/EACCES falling back to
+        // the native handle-based implementation when the emulated walk can't
+        // reach parent directories.
+        const fallbackToNative = () => {
+          realpath.native(originalPath, options, callback);
+        };
+
         // On windows, check that the root exists. On unix there is no need.
         if (!knownHard.has(base)) {
           lstat(base, (err, s) => {
+            if (err) {
+              if (err.code !== "EPERM" && err.code !== "EACCES") return callback(err);
+              return fallbackToNative();
+            }
             lastStat = s;
-            if (err) return callback(err);
             knownHard.add(base);
             LOOP();
           });
@@ -944,7 +980,10 @@ const realpath: typeof import("node:fs").realpath =
         }
 
         function gotStat(err, stats) {
-          if (err) return callback(err);
+          if (err) {
+            if (err.code === "EPERM" || err.code === "EACCES") return fallbackToNative();
+            return callback(err);
+          }
 
           // If not a symlink, skip to the next path part
           if (!stats.isSymbolicLink()) {
@@ -979,7 +1018,10 @@ const realpath: typeof import("node:fs").realpath =
           // On windows, check that the root exists. On unix there is no need.
           if (!knownHard.has(base)) {
             lstat(base, err => {
-              if (err) return callback(err);
+              if (err) {
+                if (err.code === "EPERM" || err.code === "EACCES") return fallbackToNative();
+                return callback(err);
+              }
               knownHard.add(base);
               LOOP();
             });
