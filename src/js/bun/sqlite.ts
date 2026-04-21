@@ -514,12 +514,9 @@ class Database implements SqliteTypes.Database {
 
   close(throwOnError = false) {
     this.clearQueryCache();
-    // Finalize any transient (uncached or FIFO-evicted) db.query()
-    // statements still alive. Scoped to close — a standalone
-    // clearQueryCache() must NOT touch these, because callers may still
-    // hold references from earlier db.query() calls. Without this step,
-    // sqlite3_close(true) would trip SQLITE_BUSY on any native handle
-    // the caller hasn't finalized.
+    // Finalize transient (uncached or evicted) db.query() survivors so
+    // sqlite3_close(true) won't trip SQLITE_BUSY. Scoped to close() —
+    // standalone clearQueryCache() leaves caller-held refs alone.
     for (const ref of this.#uncachedQueries) {
       ref.deref()?.finalize?.();
     }

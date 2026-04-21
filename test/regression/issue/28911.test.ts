@@ -171,7 +171,7 @@ test("standalone clearQueryCache() preserves held uncached and evicted statement
   // Standalone clearQueryCache() drops the cache but must NOT destroy
   // statements the caller still holds — that's only close()'s job.
   db.clearQueryCache();
-  expect(db[Symbol.for("Bun.Database.cache.count")]).toBe(0);
+  expect(db[cacheCountSymbol]).toBe(0);
   expect(evictable.isFinalized).toBe(false);
   expect(transient.isFinalized).toBe(false);
   expect(() => evictable.all()).not.toThrow();
